@@ -29,6 +29,15 @@ class User(TimeStampedModel):
     # When AAD SSO is wired up, the JWT 'oid' claim is passed explicitly on get_or_create,
     # overriding this default so the PK always matches the AAD Object ID.
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    # Entra ID Object ID ("oid"/"sub" of the portal token). Users are looked up
+    # by this first; null until the user's first portal sign-in links the row
+    # (e.g. rows created by hand in admin, whose id is a random UUID).
+    entra_object_id = models.UUIDField(
+        null=True,
+        blank=True,
+        unique=True,
+        help_text="Microsoft Entra Object ID, set on first sign-in through the Datalyzer Portal.",
+    )
     email = models.EmailField(unique=True, db_index=True)
     display_name = models.CharField(max_length=255)
     mobile_phone = models.CharField(max_length=40, blank=True)

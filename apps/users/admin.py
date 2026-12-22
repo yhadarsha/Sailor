@@ -9,7 +9,7 @@ class UserAdmin(admin.ModelAdmin):
         "business_phone", "role", "is_active", "last_synced_at",
     ]
     list_filter = ["role", "is_active"]
-    search_fields = ["display_name", "email", "mobile_phone", "auth_phone", "business_phone"]
+    search_fields = ["display_name", "email", "entra_object_id", "mobile_phone", "auth_phone", "business_phone"]
     readonly_fields = ["id", "last_synced_at", "created_at", "updated_at"]
 
 

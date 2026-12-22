@@ -1,29 +1,51 @@
 """
-SailorAuthMiddleware — session-based auth gate.
+Sailor middleware.
 
-Redirects any unauthenticated request to /login/ unless the path is
-on the public allow-list below.
+SailorAuthMiddleware — session gate. Sailor is entered only through the
+Datalyzer Portal (/sso). Without a valid Sailor session:
+  * API / HTMX / fetch / non-GET requests → 401 JSON (never a redirect)
+  * page requests → a tiny "redirecting" page that bounces the browser
+    through {PORTAL_URL}/sso/authorize and back to the same page, with a
+    sessionStorage loop guard (see templates/auth/_sso_js.html).
+
+OriginCheckMiddleware — CSRF hardening for cookie auth: every state-changing
+request must carry Origin == APP_URL. Django's CsrfViewMiddleware (token
+check) stays on as well.
 """
 
-from django.shortcuts import redirect
+import logging
 
-# Paths that are accessible without being logged in
-_PUBLIC_PREFIXES = (
-    "/login/",
-    "/auth/redirect/",
-    "/auth/callback/",
-    "/auth/logout/",
+from django.conf import settings
+from django.http import HttpResponseForbidden, JsonResponse
+from django.shortcuts import render
+
+from apps.core import portal_sso
+
+logger = logging.getLogger(__name__)
+
+# Exact paths that never need a Sailor session
+_PUBLIC_PATHS = {
+    "/sso",                 # portal hand-over (verifies the token itself)
+    "/sso/error",           # loop-guard / expired-link page
+    "/login/",              # old URL → portal authorize
+    "/auth/redirect/",      # old URL → portal authorize
+    "/auth/logout/",        # must work with an expired session too
     "/manifest.webmanifest",
     "/service-worker.js",
+    "/favicon.ico",
+}
+
+# Path prefixes that never need a Sailor session
+_PUBLIC_PREFIXES = (
     "/static/",
     "/admin/",          # Django admin has its own auth
-    "/favicon.ico",
     "/email-pixel/",       # Pipeline email tracking pixel
     "/campaigns/pixel/",   # Campaign email tracking pixel
     "/api/v1/leads/",      # Server-to-server leads API — authenticates itself
                            # via the X-API-Key header check in apps.leads.api;
                            # deliberately scoped, not the whole /api/v1/ tree,
                            # so future routes there aren't exposed by accident.
+    "/.well-known/appspecific/",
 )
 
 # Media sub-paths safe to serve publicly (avatars, logos, etc.)
@@ -34,14 +56,53 @@ _PUBLIC_MEDIA_PREFIXES = (
     "/media/public/",
 )
 
-# Paths that are safe to redirect back to after login (internal only)
-_SAFE_NEXT_PREFIXES = (
-    "/pipeline/",
-    "/dashboard/",
-    "/imports/",
-    "/leads/",
-    "/call/",
-)
+
+def _is_public(path: str) -> bool:
+    if path in _PUBLIC_PATHS:
+        return True
+    if any(path.startswith(prefix) for prefix in _PUBLIC_PREFIXES):
+        return True
+    return any(path.startswith(prefix) for prefix in _PUBLIC_MEDIA_PREFIXES)
+
+
+def _wants_json(request) -> bool:
+    """True for anything that isn't a top-level page navigation."""
+    if request.method not in ("GET", "HEAD"):
+        return True
+    if request.path_info.startswith("/api/"):
+        return True
+    if request.headers.get("HX-Request"):
+        return True
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return True
+    # Browsers send Sec-Fetch-Mode: navigate for real page loads
+    mode = request.headers.get("Sec-Fetch-Mode")
+    if mode and mode != "navigate":
+        return True
+    accept = request.headers.get("Accept", "")
+    return "application/json" in accept and "text/html" not in accept
+
+
+def unauthenticated_response(request):
+    return_to = request.get_full_path()
+    if _wants_json(request):
+        return JsonResponse(
+            {
+                "error": "unauthenticated",
+                "authorizeUrl": portal_sso.authorize_url(return_to),
+            },
+            status=401,
+        )
+    # Page load: bounce through the portal from the browser, so the
+    # sessionStorage loop guard runs (a plain 302 couldn't count bounces).
+    response = render(
+        request,
+        "auth/sso_bounce.html",
+        {"return_to": portal_sso.safe_return_to(return_to)},
+        status=401,
+    )
+    response["Cache-Control"] = "no-store"
+    return response
 
 
 class SailorAuthMiddleware:
@@ -49,24 +110,37 @@ class SailorAuthMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        path = request.path_info
-
-        # Allow public paths through unconditionally
-        if any(path.startswith(prefix) for prefix in _PUBLIC_PREFIXES):
+        if _is_public(request.path_info):
             return self.get_response(request)
 
-        # Whitelist specific public media sub-dirs; gate everything else under /media/
-        if path.startswith("/media/"):
-            if any(path.startswith(p) for p in _PUBLIC_MEDIA_PREFIXES):
-                return self.get_response(request)
-            if not request.session.get("sailor_user"):
-                return redirect("/login/")
-            return self.get_response(request)
+        if portal_sso.validate_session(request) is None:
+            return unauthenticated_response(request)
 
-        # Require session auth for everything else
-        if not request.session.get("sailor_user"):
-            if any(path.startswith(p) for p in _SAFE_NEXT_PREFIXES):
-                request.session["login_next"] = path
-            return redirect("/login/")
+        return self.get_response(request)
 
+
+class OriginCheckMiddleware:
+    """Reject POST/PUT/PATCH/DELETE unless Origin is exactly APP_URL."""
+
+    UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+    # Server-to-server endpoints with their own auth (no browser, no Origin)
+    EXEMPT_PREFIXES = ("/api/v1/leads/",)
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        if request.method in self.UNSAFE_METHODS and not request.path_info.startswith(
+            self.EXEMPT_PREFIXES
+        ):
+            origin = request.headers.get("Origin")
+            expected = settings.APP_URL
+            if not expected or origin != expected:
+                logger.warning(
+                    "Blocked %s %s: Origin %r does not match APP_URL",
+                    request.method, request.path_info, origin,
+                )
+                if request.headers.get("HX-Request") or request.path_info.startswith("/api/"):
+                    return JsonResponse({"error": "origin not allowed"}, status=403)
+                return HttpResponseForbidden("Cross-origin request blocked.")
         return self.get_response(request)

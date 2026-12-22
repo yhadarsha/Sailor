@@ -54,22 +54,37 @@ LOCAL_APPS = [
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
 
+# ── Datalyzer Portal SSO ──────────────────────────────────────────────────────
+# The portal is the only way in. It signs users in with Microsoft Entra ID,
+# decides who may open Sailor, and hands them over to {APP_URL}/sso?token=<JWT>.
+# All three must be set; /sso and the Origin check fail closed when they're empty.
+PORTAL_URL    = env("PORTAL_URL",    default="").rstrip("/")   # e.g. https://portal.datalyzerint.com
+PORTAL_APP_ID = env("PORTAL_APP_ID", default="")               # e.g. sailor (the token's "aud")
+APP_URL       = env("APP_URL",       default="").rstrip("/")   # e.g. https://sailor.datalyzerint.com
+
 # ── Session ───────────────────────────────────────────────────────────────────
-SESSION_COOKIE_AGE              = 28800   # 8 hours
-SESSION_EXPIRE_AT_BROWSER_CLOSE = True
+# Sailor's own session, created after a verified portal token. Stored in the DB
+# (shared by every Gunicorn worker), cookie is host-only (no Domain attribute).
+SESSION_IDLE_TIMEOUT_MINUTES   = env.int("SESSION_IDLE_TIMEOUT_MINUTES",   default=60)  # sliding
+SESSION_ABSOLUTE_TIMEOUT_HOURS = env.int("SESSION_ABSOLUTE_TIMEOUT_HOURS", default=8)   # hard cap
+SESSION_COOKIE_AGE              = SESSION_IDLE_TIMEOUT_MINUTES * 60
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False   # new windows stay signed in while the session is valid
 SESSION_COOKIE_HTTPONLY         = True
 SESSION_COOKIE_SAMESITE         = "Lax"
+SESSION_COOKIE_DOMAIN           = None    # host-only: other *.datalyzerint.com apps can't read it
 
 # ── Middleware ────────────────────────────────────────────────────────────────
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    # Rejects POST/PUT/PATCH/DELETE whose Origin header isn't APP_URL
+    "apps.core.middleware.OriginCheckMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    # Sailor SSO — must come after SessionMiddleware
+    # Sailor session gate (portal SSO) — must come after SessionMiddleware
     "apps.core.middleware.SailorAuthMiddleware",
 ]
 
@@ -159,7 +174,10 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 
-# ── Azure AD SSO ──────────────────────────────────────────────────────────────
+# ── Azure AD (mailbox link only) ──────────────────────────────────────────────
+# NOT a way to sign in any more. Used only after a portal sign-in, to silently
+# obtain the user's delegated Graph token (Mail.Send) for lead/campaign emails.
+# AZURE_AD_REDIRECT_URI stays {APP_URL}/auth/callback/ (already registered).
 AZURE_AD_TENANT_ID     = env("AZURE_AD_TENANT_ID",     default="")
 AZURE_AD_CLIENT_ID     = env("AZURE_AD_CLIENT_ID",     default="")
 AZURE_AD_CLIENT_SECRET = env("AZURE_AD_CLIENT_SECRET", default="")

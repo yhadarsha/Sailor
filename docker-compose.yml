@@ -17,6 +17,12 @@ services:
       DB_PORT: 5432
       REDIS_URL: redis://redis:6379/0
       ALLOWED_HOSTS: localhost,127.0.0.1,0.0.0.0
+      # Datalyzer Portal SSO
+      PORTAL_URL: ${PORTAL_URL:-https://portal.datalyzerint.com}
+      PORTAL_APP_ID: ${PORTAL_APP_ID:-sailor}
+      APP_URL: ${APP_URL:-http://localhost:50000}
+      SESSION_IDLE_TIMEOUT_MINUTES: ${SESSION_IDLE_TIMEOUT_MINUTES:-60}
+      SESSION_ABSOLUTE_TIMEOUT_HOURS: ${SESSION_ABSOLUTE_TIMEOUT_HOURS:-8}
       AZURE_AD_TENANT_ID: ${AZURE_AD_TENANT_ID:-}
       AZURE_AD_CLIENT_ID: ${AZURE_AD_CLIENT_ID:-}
       AZURE_AD_CLIENT_SECRET: ${AZURE_AD_CLIENT_SECRET:-}

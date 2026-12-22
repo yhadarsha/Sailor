@@ -1,28 +1,48 @@
 """
-Sailor SSO — Azure AD auth views.
+Sailor sign-in — Datalyzer Portal SSO, plus Microsoft mailbox link.
 
-Flow:
-  GET  /login/          → login page (org-style: dark bg + card)
-  GET  /auth/redirect/  → build Microsoft OAuth URL → redirect
-  GET  /auth/callback/  → exchange code, store user in session, → /pipeline/
-  GET  /auth/logout/    → clear session → Azure AD logout
+The portal is the only way in:
+  GET  /sso?token=<JWT>[&returnTo=<path>]
+                         → verify portal token, map user, start Sailor session,
+                           302 to returnTo (removes the token from the URL)
+  GET  /sso/error        → "Sign-in link expired or invalid" (loop guard)
+  GET  /login/, /auth/redirect/
+                         → old URLs: 302 to the portal authorize URL
+  POST /auth/logout/     → end Sailor session, go to the portal
+                           (does not sign out of Microsoft or the portal)
+
+Microsoft (MSAL) is no longer a way in. It is used only AFTER a verified
+portal sign-in, to obtain the user's delegated Graph token (Mail.Send) for
+lead and campaign emails:
+  GET  /auth/mail/connect/  → Microsoft authorize with login_hint = portal
+                              email; prompt=none (silent) unless the user
+                              clicked "Connect Outlook"
+  GET  /auth/callback/      → exchange code, reject if the Microsoft oid
+                              differs from the portal oid, store token cache
 """
 
 import secrets
 import logging
 from urllib.parse import urlencode
 
-import uuid as _uuid
 import msal
 import requests
 from django.conf import settings
 from django.shortcuts import redirect, render
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_GET, require_POST
 
-from apps.users.models import AllowedLogin, User, UserMailToken
+from apps.core import portal_sso
+from apps.users.models import User, UserMailToken
 from apps.core.crypto import encrypt_str
 
 logger = logging.getLogger(__name__)
+
+# Session keys for the mailbox link
+MAIL_LINK_STATUS_KEY = "mail_link_status"   # "needed" | "mismatch" | absent
+MAIL_LINK_RETURN_KEY = "mail_link_return"
+OAUTH_STATE_KEY = "oauth_state"
 
 
 def _sync_graph_phone_fields(user: User | None, access_token: str | None) -> None:
@@ -99,43 +119,60 @@ def _msal_app(token_cache: msal.SerializableTokenCache | None = None) -> msal.Co
     )
 
 
+
+def _session_user(request) -> User | None:
+    user_id = (request.session.get("sailor_user") or {}).get("user_id")
+    if not user_id:
+        return None
+    return User.objects.filter(pk=user_id).first()
+
+
 def get_access_token(request) -> str | None:
     """
-    Return a valid access token for the logged-in user, refreshing silently if
-    the cached token has expired.  Returns None if no cache or refresh fails
-    (caller should surface an error asking the user to re-login).
+    Return a valid Graph access token for the logged-in user, refreshing
+    silently if needed. Tries the session's MSAL cache first, then the
+    persistent UserMailToken store. Returns None (and flags the "Connect
+    Outlook" banner) when neither works.
     """
     cache_data = request.session.get("msal_token_cache")
-    if not cache_data:
-        return None
+    if cache_data:
+        cache = msal.SerializableTokenCache()
+        cache.deserialize(cache_data)
 
-    cache = msal.SerializableTokenCache()
-    cache.deserialize(cache_data)
+        app = _msal_app(token_cache=cache)
+        accounts = app.get_accounts()
+        result = None
+        if accounts:
+            result = app.acquire_token_silent(
+                scopes=settings.AZURE_AD_SCOPES,
+                account=accounts[0],
+            )
 
-    app = _msal_app(token_cache=cache)
-    accounts = app.get_accounts()
-    if not accounts:
-        return None
+        # Persist refreshed cache back into session, and also into UserMailToken
+        # so the persistent copy used by the campaign-send worker stays current.
+        if cache.has_state_changed:
+            request.session["msal_token_cache"] = cache.serialize()
+            request.session.modified = True
+            _persist_mail_token(_session_user(request), cache)
 
-    result = app.acquire_token_silent(
-        scopes=settings.AZURE_AD_SCOPES,
-        account=accounts[0],
-    )
+        if result and "access_token" in result:
+            return result["access_token"]
 
-    # Persist refreshed cache back into session, and also into UserMailToken
-    # so the persistent copy used by the campaign-send worker stays current.
-    if cache.has_state_changed:
-        request.session["msal_token_cache"] = cache.serialize()
-        request.session.modified = True
-        sailor_oid = (request.session.get("sailor_user") or {}).get("oid")
-        if sailor_oid:
-            user = User.objects.filter(pk=sailor_oid).first()
-            _persist_mail_token(user, cache)
+    # Fall back to the persistent store (the normal case after a portal sign-in
+    # when the mailbox was linked in an earlier session).
+    user = _session_user(request)
+    if user is not None:
+        from apps.campaigns.tasks import _get_token_from_persistent_store
+        try:
+            token = _get_token_from_persistent_store(user)
+        except Exception as exc:
+            logger.warning("Persistent mail token refresh failed for %s: %s", user.email, exc)
+            token = None
+        if token:
+            return token
 
-    if result and "access_token" in result:
-        return result["access_token"]
+    request.session[MAIL_LINK_STATUS_KEY] = "needed"
     return None
-
 
 def _persist_mail_token(user: "User | None", cache: msal.SerializableTokenCache) -> None:
     """
@@ -157,161 +194,191 @@ def _persist_mail_token(user: "User | None", cache: msal.SerializableTokenCache)
         logger.warning("Failed to persist mail token for %s: %s", user.email, exc)
 
 
+
+
+def _has_mail_token(user: User) -> bool:
+    return UserMailToken.objects.filter(user=user).exclude(encrypted_cache="").exists()
+
+
+def _mail_link_enabled() -> bool:
+    return bool(settings.AZURE_AD_CLIENT_ID and settings.AZURE_AD_CLIENT_SECRET)
+
+
+def _no_referrer(response):
+    """The /sso URL carries the token: never leak it, never cache it."""
+    response["Referrer-Policy"] = "no-referrer"
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+def _sso_error(request, return_to: str, status: int = 401):
+    return _no_referrer(render(
+        request,
+        "auth/sso_error.html",
+        {
+            "try_again_url": portal_sso.authorize_url(return_to),
+            "portal_url": settings.PORTAL_URL,
+        },
+        status=status,
+    ))
+
+
 # ── Views ─────────────────────────────────────────────────────────────────────
 
-def login_page(request):
-    """Render the org-style login page (no username/password — single SSO button)."""
-    if request.session.get("sailor_user"):
-        return redirect("/pipeline/")
-    return render(request, "auth/login.html")
+@never_cache
+@require_GET
+def sso(request):
+    """
+    Portal hand-over. Verifies the token on the server, starts Sailor's own
+    session and redirects to returnTo. On failure shows the error page and
+    never auto-redirects back to the portal (that's what prevents loops).
+    """
+    return_to = portal_sso.safe_return_to(request.GET.get("returnTo"))
+
+    try:
+        claims = portal_sso.verify_portal_token(request.GET.get("token", ""))
+    except portal_sso.PortalTokenError as exc:
+        logger.warning("Portal SSO token rejected: %s", exc.reason)
+        return _sso_error(request, return_to)
+
+    try:
+        user = portal_sso.resolve_user(claims)
+    except portal_sso.NoAccess as exc:
+        logger.warning("Portal SSO: no Sailor access: %s", exc.reason)
+        request.session.flush()
+        return _no_referrer(render(
+            request,
+            "auth/sso_no_access.html",
+            {"portal_url": settings.PORTAL_URL, "email": claims.get("email", "")},
+            status=403,
+        ))
+
+    portal_sso.start_session(request, user, claims)
+    logger.info("Portal SSO sign-in: %s", user.email)
+
+    # First session without a stored Graph token: link the mailbox silently.
+    if _mail_link_enabled() and not _has_mail_token(user):
+        return _no_referrer(redirect(_mail_connect_url(return_to)))
+
+    return _no_referrer(redirect(return_to))
 
 
-def azure_redirect(request):
+@never_cache
+@require_GET
+def sso_error(request):
+    """Shown by the browser-side loop guard (too many portal bounces)."""
+    return _sso_error(request, portal_sso.safe_return_to(request.GET.get("returnTo")), status=200)
+
+
+@require_GET
+def login_redirect(request):
+    """Old /login/ and /auth/redirect/ URLs: the portal is the only way in."""
+    if portal_sso.validate_session(request) is not None:
+        return redirect(settings.LOGIN_REDIRECT_URL)
+    return redirect(portal_sso.authorize_url("/"))
+
+
+def _mail_connect_url(return_to: str, interactive: bool = False) -> str:
+    params = {"returnTo": return_to}
+    if interactive:
+        params["interactive"] = "1"
+    return f"/auth/mail/connect/?{urlencode(params)}"
+
+
+@require_GET
+def mail_connect(request):
     """
-    Build the Microsoft authorization URL and redirect the browser there.
-    Stores a CSRF state token in the session to validate on callback.
+    Start the Microsoft mailbox link for the signed-in user (session is
+    required by the middleware). Silent (prompt=none) by default; the
+    "Connect Outlook" button passes interactive=1.
     """
+    return_to = portal_sso.safe_return_to(request.GET.get("returnTo"))
+    if not _mail_link_enabled():
+        return redirect(return_to)
+
+    sailor = request.session.get("sailor_user") or {}
     state = secrets.token_urlsafe(24)
-    request.session["oauth_state"] = state
+    request.session[OAUTH_STATE_KEY] = state
+    request.session[MAIL_LINK_RETURN_KEY] = return_to
 
-    app = _msal_app()
-    auth_url = app.get_authorization_request_url(
+    extra = {"login_hint": sailor.get("email", "")}
+    if request.GET.get("interactive") != "1":
+        extra["prompt"] = "none"
+
+    auth_url = _msal_app().get_authorization_request_url(
         scopes=settings.AZURE_AD_SCOPES,
         state=state,
         redirect_uri=settings.AZURE_AD_REDIRECT_URI,
+        **extra,
     )
     return redirect(auth_url)
 
 
+@require_GET
 def auth_callback(request):
     """
-    Handle the redirect from Microsoft after the user authenticates.
-    Exchange the code for tokens, extract identity, upsert User row,
-    store a compact auth dict in the session, then redirect to the board.
+    Microsoft redirect after the mailbox link. Never creates a session
+    (the middleware already required one). Stores the token cache only if
+    the Microsoft account is the same person the portal signed in.
     """
-    # ── Error from Microsoft ──────────────────────────────────────────────────
+    sailor = request.session.get("sailor_user") or {}
+    return_to = portal_sso.safe_return_to(request.session.pop(MAIL_LINK_RETURN_KEY, "/"))
+
+    returned_state = request.GET.get("state", "")
+    saved_state = request.session.pop(OAUTH_STATE_KEY, None)
+    if not saved_state or not secrets.compare_digest(returned_state, saved_state):
+        logger.warning("Mailbox link: OAuth state mismatch.")
+        request.session[MAIL_LINK_STATUS_KEY] = "needed"
+        return redirect(return_to)
+
     error = request.GET.get("error")
     if error:
-        description = request.GET.get("error_description", "No details provided.")
-        logger.error("Azure AD login error: %s — %s", error, description)
-        return render(request, "auth/login.html", {
-            "error": f"Login failed: {description}",
-        })
+        # login_required / interaction_required / consent_required are normal
+        # for the silent attempt: show the "Connect Outlook" banner instead.
+        logger.info("Mailbox link not completed: %s", error)
+        request.session[MAIL_LINK_STATUS_KEY] = "needed"
+        return redirect(return_to)
 
-    # ── CSRF state check ──────────────────────────────────────────────────────
-    returned_state = request.GET.get("state", "")
-    saved_state    = request.session.pop("oauth_state", None)
-    if not saved_state or returned_state != saved_state:
-        logger.warning("OAuth state mismatch — possible CSRF attempt.")
-        return render(request, "auth/login.html", {
-            "error": "Session mismatch. Please try logging in again.",
-        })
-
-    # ── Exchange code for tokens ──────────────────────────────────────────────
     code = request.GET.get("code", "")
-    if not code:
-        return render(request, "auth/login.html", {
-            "error": "Authorization code missing. Please try again.",
-        })
-
     cache = msal.SerializableTokenCache()
-    app = _msal_app(token_cache=cache)
-    result = app.acquire_token_by_authorization_code(
+    result = _msal_app(token_cache=cache).acquire_token_by_authorization_code(
         code=code,
         scopes=settings.AZURE_AD_SCOPES,
         redirect_uri=settings.AZURE_AD_REDIRECT_URI,
-    )
+    ) if code else {"error": "missing_code"}
 
     if "error" in result:
-        logger.error("Token exchange error: %s — %s",
+        logger.error("Mailbox link token exchange error: %s — %s",
                      result.get("error"), result.get("error_description"))
-        return render(request, "auth/login.html", {
-            "error": "Could not complete sign-in. Please try again.",
-        })
+        request.session[MAIL_LINK_STATUS_KEY] = "needed"
+        return redirect(return_to)
 
-    # ── Extract user identity from id_token claims ────────────────────────────
-    claims       = result.get("id_token_claims", {})
-    oid          = claims.get("oid") or claims.get("sub", "")
-    display_name = claims.get("name", "")
-    email        = (claims.get("preferred_username") or claims.get("email", "")).lower()
-
-    if not oid:
-        logger.error("No 'oid' claim in id_token. Claims: %s", claims)
-        return render(request, "auth/login.html", {
-            "error": "Could not read your identity from Microsoft. Contact IT.",
-        })
-    if not email:
-        logger.error("No email/preferred_username claim in id_token. Claims: %s", claims)
-        return render(request, "auth/login.html", {
-            "error": "Could not read your email from Microsoft. Contact IT.",
-        })
-
-    allowed_login = AllowedLogin.objects.filter(email__iexact=email, is_active=True).first()
-    if not allowed_login:
-        logger.warning("Blocked Sailor login for non-allow-listed user: %s", email)
-        return render(request, "auth/login.html", {
-            "error": "Your Microsoft account is authenticated, but Sailor access is not enabled. Ask the admin to add your email.",
-        }, status=403)
-
-    # ── Upsert the local User row (cache of AAD identity) ────────────────────
-    try:
-        user, created = User.objects.get_or_create(
-            id=_uuid.UUID(oid),
-            defaults={
-                "email": email,
-                "display_name": display_name,
-                "role": allowed_login.role,
-                "is_active": True,
-            },
+    ms_oid = str((result.get("id_token_claims") or {}).get("oid", "")).lower()
+    if not ms_oid or ms_oid != str(sailor.get("oid", "")).lower():
+        logger.warning(
+            "Mailbox link rejected for %s: Microsoft account oid differs from portal oid",
+            sailor.get("email"),
         )
-        if not created:
-            # Sync display_name / email in case they changed in AAD
-            updated = []
-            if user.display_name != display_name and display_name:
-                user.display_name = display_name
-                updated.append("display_name")
-            if user.email != email and email:
-                user.email = email
-                updated.append("email")
-            if user.role != allowed_login.role:
-                user.role = allowed_login.role
-                updated.append("role")
-            if updated:
-                user.save(update_fields=updated + ["updated_at"])
-    except Exception as exc:
-        logger.exception("Failed to upsert user oid=%s: %s", oid, exc)
-        # Don't block login just because the local DB write failed
-        user = None
+        request.session[MAIL_LINK_STATUS_KEY] = "mismatch"
+        return redirect(return_to)
 
-    _sync_graph_phone_fields(user, result.get("access_token"))
-
-    # ── Persist minimal auth info + MSAL token cache in session ──────────────
-    # Cycle session ID to prevent session fixation attacks
-    request.session.cycle_key()
-
-    request.session["sailor_user"] = {
-        "oid":          oid,
-        "email":        email,
-        "display_name": display_name,
-        "role":         user.role,   # "admin" | "sales" | "viewer"
-    }
+    user = _session_user(request)
     request.session["msal_token_cache"] = cache.serialize()
-
+    request.session.pop(MAIL_LINK_STATUS_KEY, None)
     # Persist a copy independent of the session — see UserMailToken docstring.
-    # This is what makes scheduled campaign sends survive the 8h session
-    # expiry / the user being on leave on the scheduled day.
     _persist_mail_token(user, cache)
+    _sync_graph_phone_fields(user, result.get("access_token"))
+    logger.info("Mailbox linked for %s", sailor.get("email"))
+    return redirect(return_to)
 
-    next_url = request.session.pop("login_next", None) or settings.LOGIN_REDIRECT_URL
-    logger.info("User logged in: %s (%s)", display_name, email)
-    return redirect(next_url)
 
-
+@require_POST
 def logout(request):
     """
-    Clear the Sailor session and redirect to login.
-    Does NOT call Microsoft's end_session_endpoint so the AAD SSO cookie
-    is preserved — the user stays signed in to O365 but out of Sailor.
+    End the Sailor session (server-side + cookie) and go to the portal.
+    Does NOT sign out of Microsoft or the portal: while the portal session is
+    active, opening Sailor again signs the user back in silently. The stored
+    mail token is kept so scheduled campaign sends keep working.
     """
-    request.session.flush()
-    return redirect("login")
+    request.session.flush()  # SessionMiddleware then deletes the cookie
+    return redirect(settings.PORTAL_URL or "/")

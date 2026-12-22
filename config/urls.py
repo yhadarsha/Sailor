@@ -18,11 +18,17 @@ urlpatterns = [
 
     path("admin/", admin.site.urls),
 
-    # ── Azure AD SSO ──────────────────────────────────────────────────────────
-    path("login/",         auth_views.login_page,    name="login"),
-    path("auth/redirect/", auth_views.azure_redirect, name="auth_redirect"),
-    path("auth/callback/", auth_views.auth_callback,  name="auth_callback"),
-    path("auth/logout/",   auth_views.logout,          name="auth_logout"),
+    # ── Datalyzer Portal SSO (the only way in) ───────────────────────────────
+    path("sso",            auth_views.sso,            name="sso"),
+    path("sso/error",      auth_views.sso_error,      name="sso_error"),
+    path("auth/logout/",   auth_views.logout,         name="auth_logout"),
+    # Old sign-in URLs → portal authorize
+    path("login/",         auth_views.login_redirect, name="login"),
+    path("auth/redirect/", auth_views.login_redirect, name="auth_redirect"),
+
+    # ── Microsoft mailbox link (Graph Mail.Send) — after portal sign-in only ─
+    path("auth/mail/connect/", auth_views.mail_connect,  name="mail_connect"),
+    path("auth/callback/",     auth_views.auth_callback, name="auth_callback"),
 
     # PWA / call handoff
     path("manifest.webmanifest", pwa_views.manifest, name="pwa_manifest"),

@@ -94,3 +94,23 @@ class SoftDeleteModel(BaseModel):
     @property
     def is_deleted(self) -> bool:
         return self.deleted_at is not None
+
+
+class UsedPortalToken(models.Model):
+    """
+    Replay protection for Datalyzer Portal launch tokens.
+
+    Every accepted token's `jti` is inserted here; the primary-key constraint
+    makes a second use fail atomically across all Gunicorn workers/containers.
+    Rows are only needed until the token's own expiry and are purged
+    opportunistically by apps.core.portal_sso.
+    """
+
+    jti = models.CharField(max_length=255, primary_key=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        db_table = "used_portal_tokens"
+
+    def __str__(self) -> str:
+        return self.jti

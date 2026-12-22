@@ -29,6 +29,12 @@ services:
       - "50000:50000"
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.production
+      # Datalyzer Portal SSO
+      PORTAL_URL: https://portal.datalyzerint.com
+      PORTAL_APP_ID: sailor
+      APP_URL: https://sailor.datalyzerint.com
+      SESSION_IDLE_TIMEOUT_MINUTES: "60"
+      SESSION_ABSOLUTE_TIMEOUT_HOURS: "8"
       SECRET_KEY: 52b7b6d2-2234-49f8-8d65-a57004a008f8
       ALLOWED_HOSTS: "sailor.datalyzerint.com"
       DB_NAME: lms_db

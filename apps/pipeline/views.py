@@ -1004,7 +1004,7 @@ def send_email(request, lead_id):
     if not access_token:
         return _email_response(
             False,
-            "Session token expired. Please log out and log back in to send emails.",
+            "Your Outlook mailbox isn't connected to Sailor. Reload the page and click \"Connect Outlook\", then try again.",
         )
 
     # ── Process uploaded attachments ──────────────────────────────────────────
